@@ -71,7 +71,19 @@ const checkAsync = async (name, fn) => {
 };
 
 console.log('\n[稀有度分档]');
-check('7 个工具全部注册', () => assert.equal(tools.size, 7));
+check('8 个工具全部注册', () => assert.equal(tools.size, 8));
+check('每个工具都有 category 和 icon，界面上才好看', () => {
+  for (const [id, def] of tools) {
+    assert.ok(def.category, `${id} 缺 category`);
+    assert.ok(def.icon, `${id} 缺 icon`);
+  }
+});
+check('工具 id 符合 registerTool 的命名规则', () => {
+  for (const [id, def] of tools) {
+    assert.equal(def.id, id);
+    assert.match(id, /^[a-zA-Z0-9_-]{1,38}$/, `${id} 不合法`);
+  }
+});
 check('作者占比决定档位：占比高的是 N，占比低的是 SSR', () => {
   const ranks = rankAuthors(seed, { ssr: 2, sr: 10, r: 25 });
   // 晨于曦Asahi 2/4 = 50% > 25% → N；路人甲 1/4 = 25% <= 25% → R
@@ -118,6 +130,28 @@ await checkAsync('冷却生效', async () => {
   assert.ok(second.isError, '第二次应被冷却挡住');
   assert.match(second.content, /再等/);
   settings.cooldownSec = 0;
+});
+
+console.log('\n[帮助]');
+await checkAsync('help 列出所有玩法', async () => {
+  const r = await tools.get('help').execute(ctx());
+  assert.ok(!r.isError);
+  for (const kw of ['抽卡', '查语录', '语录统计', '投稿', '撤回', '还原']) {
+    assert.ok(r.content.includes(kw), `帮助里应该提到「${kw}」`);
+  }
+});
+await checkAsync('help 反映当前配置的上限与冷却，不是写死的', async () => {
+  settings.maxDraw = 20;
+  settings.cooldownSec = 30;
+  const r = await tools.get('help').execute(ctx());
+  assert.match(r.content, /上限 20 条/);
+  assert.match(r.content, /30 秒冷却/);
+  settings.maxDraw = 50;
+  settings.cooldownSec = 0;
+});
+await checkAsync('冷却为 0 时不显示冷却提示', async () => {
+  const r = await tools.get('help').execute(ctx());
+  assert.ok(!r.content.includes('秒冷却'), '冷却关了就不该提');
 });
 
 console.log('\n[查询]');

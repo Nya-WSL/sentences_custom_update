@@ -24,6 +24,7 @@ export function setup(api) {
   cfg = api.config;
   log = api.log;
 
+  api.registerTool(makeHelpTool());
   api.registerTool(makeDrawTool());
   api.registerTool(makeByIdTool());
   api.registerTool(makeSearchTool());
@@ -115,6 +116,49 @@ function ranks() {
 
 function pickRandom(list) {
   return list[Math.floor(Math.random() * list.length)];
+}
+
+// ── 工具：帮助 ─────────────────────────────────────────────────────────
+
+function makeHelpTool() {
+  return {
+    id: 'help',
+    name: '语录帮助',
+    description: '列出这个技能支持的所有用法。群友问"语录怎么用""有什么功能""帮助""怎么投稿"时用。',
+    category: 'system',
+    icon: '❓',
+    parameters: { type: 'object', properties: {}, required: [] },
+    async execute(_ctx) {
+      const c = cfg();
+      const cap = Math.min(50, Math.max(1, Number(c.maxDraw) || 50));
+      const cd = Number(c.cooldownSec) || 0;
+      const cdText = cd > 0 ? `（同一人 ${cd} 秒冷却）` : '';
+      return {
+        content: `楠桐语录 · 用法
+
+【抽卡】${cdText}
+  楠桐语录 / 抽卡 / 来一条语录 —— 抽一张，带稀有度
+  十连 / 抽 10 条 —— 一次抽多张，上限 ${cap} 条
+  抽 晨于曦Asahi 的 —— 只抽某个作者的（UP 池）
+
+【查询】
+  查语录 g12 / g12 是啥 —— 按编号精确查
+  有没有说「晨宝」的语录 —— 按关键词搜
+
+【统计】
+  语录统计 —— 库容量、作者分布、稀有度分布
+  我抽了多少 / 谁最非 —— 抽卡累计
+
+【投稿管理】仅群主 / 管理员 / 白名单
+  投稿语录：（内容）——某某说的
+  撤回 g12 —— 删掉一条
+  还原语录 —— 回滚上一次投稿或撤回
+
+稀有度按作者定档：该作者条目占比 <=2% 是 SSR、<=10% 是 SR、
+<=25% 是 R，其余 N。作者说得越少，他的语录越稀有。`
+      };
+    }
+  };
 }
 
 // ── 工具：抽卡 ─────────────────────────────────────────────────────────
