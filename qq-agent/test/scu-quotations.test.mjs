@@ -243,8 +243,50 @@ await checkAsync('重复投稿不重复写入', async () => {
   assert.match(r.content, /已经收过/);
 });
 await checkAsync('缺 author 被拒', async () => {
-  const r = await tools.get('upload').execute(ctx(), { msg: '只有内容' });
+  const r = await tools.get('upload').execute(ctx({ session: { trigger: [{ senderId: '9101' }] } }), { msg: '只有内容' });
   assert.ok(r.isError);
+});
+
+// 引用投稿：宿主不把引用放 store 的 reply 字段，而是渲染进正文
+// （onebot.js:472 → `[引用 名字(QQ:123)：内容]`），所以从触发消息文本里抠。
+const quotedCtx = (text) => ctx({ session: { trigger: [{ senderId: '9101', text }] } });
+
+await checkAsync('引用投稿：不传 msg/author，用被引用内容当正文、被引用人当作者', async () => {
+  const r = await tools.get('upload').execute(
+    quotedCtx('[引用 稻荷神的灵狐(QQ:123456)：被引用的这句话] 投稿'),
+    {}
+  );
+  assert.ok(!r.isError, r.content);
+  assert.match(r.content, /被引用的这句话/);
+  assert.match(r.content, /稻荷神的灵狐/);
+});
+await checkAsync('引用投稿：没有 QQ 号的引用也能解析', async () => {
+  const r = await tools.get('upload').execute(
+    quotedCtx('[引用 六翼：只有名字没有QQ] 收一下'),
+    {}
+  );
+  assert.ok(!r.isError, r.content);
+  assert.match(r.content, /只有名字没有QQ/);
+  assert.match(r.content, /六翼/);
+});
+await checkAsync('引用投稿：显式传参优先于引用', async () => {
+  const r = await tools.get('upload').execute(
+    quotedCtx('[引用 稻荷神的灵狐(QQ:123456)：被引用的这句话] 投稿'),
+    { msg: '我手动写的正文', author: '手写作者' }
+  );
+  assert.ok(!r.isError, r.content);
+  assert.match(r.content, /我手动写的正文/);
+  assert.match(r.content, /手写作者/);
+});
+await checkAsync('引用取不到内容时给出可操作提示，而不是空正文入库', async () => {
+  const r = await tools.get('upload').execute(quotedCtx('[引用消息] 投稿'), {});
+  assert.ok(r.isError, '不该把空内容收进去');
+  assert.match(r.content, /引用/);
+});
+await checkAsync('没有引用也没传正文时，提示可以靠引用投稿', async () => {
+  const r = await tools.get('upload').execute(quotedCtx('随手一句没有引用'), {});
+  assert.ok(r.isError);
+  assert.match(r.content, /引用/);
 });
 
 console.log('\n[撤回与还原]');

@@ -119,6 +119,33 @@ function ranks() {
   return { ssr: c.ssrPercent, sr: c.srPercent, r: c.rPercent };
 }
 
+/**
+ * 从触发消息里解析出「引用」块。
+ *
+ * 宿主不会把引用单独放进 store 的 reply 字段（app.js 调 appendIncoming 时没传
+ * reply），而是把引用渲染进消息正文：onebot.js:472 拼成
+ * `[引用 名字(QQ:123)：内容]`。所以只能从文本里抠。
+ *
+ * 三种形态都要认：
+ *   `[引用 名字(QQ:123)：内容]`  ← 正常，能解析到 QQ
+ *   `[引用 名字：内容]`           ← 解析不到 QQ 时没这段
+ *   `[引用消息]`                  ← 引用取不到内容（撤回/过期）
+ *
+ * @returns {{author: string, text: string, qq: string}|null} 没有引用时返回 null
+ */
+const REPLY_RE = /\[引用(?:\s+([^\]()：]+?)(?:\(QQ:(\d+)\))?：([^\]]*))?\]/;
+
+function quotedOf(ctx) {
+  const trigger = ctx.session?.trigger;
+  if (!Array.isArray(trigger) || !trigger.length) return null;
+  const last = trigger[trigger.length - 1];
+  const m = String(last?.text ?? '').match(REPLY_RE);
+  if (!m || !m[1]) return null;   // 没引用，或只有 `[引用消息]` 取不到内容
+  const text = String(m[3] ?? '').trim();
+  if (!text) return null;
+  return { author: String(m[1]).trim(), text, qq: String(m[2] ?? '') };
+}
+
 function pickRandom(list) {
   return list[Math.floor(Math.random() * list.length)];
 }
@@ -160,6 +187,7 @@ ${upText}
 
 【投稿管理】仅群主 / 管理员 / 白名单
   投稿语录：（内容）——某某说的
+  引用那句话再发「投稿」—— 不用打正文，自动用被引用的内容和人
   撤回 g12 —— 删掉一条
   还原语录 —— 回滚上一次投稿或撤回
 
@@ -415,23 +443,36 @@ function makeUploadTool() {
     id: 'upload',
     name: '投稿语录',
     description: '往语录库里新增一条。只有群主/管理员或白名单能用。'
-      + '群友说"投稿语录""收录这句"并给出内容和作者时用。',
+      + '群友说"投稿语录""收录这句"并给出内容和作者时用。'
+      + '如果他是【引用/回复】了某条消息再投稿，就不用传 msg 和 author——'
+      + '不传就自动用被引用的那句话当正文、被引用的人当作者。',
     category: 'media',
     icon: '📥',
     parameters: {
       type: 'object',
       properties: {
-        msg: { type: 'string', description: '语录正文' },
-        author: { type: 'string', description: '说话人（作者），必填' },
+        msg: { type: 'string', description: '语录正文。引用某条消息投稿时可省略，会用被引用的内容' },
+        author: { type: 'string', description: '说话人（作者）。引用投稿时可省略，会用被引用人' },
         uploader: { type: 'string', description: '投稿来源/投稿人备注，可不填' }
       },
-      required: ['msg', 'author']
+      required: []
     },
     async execute(ctx, args) {
-      const msg = String(args?.msg ?? '').trim();
-      const author = String(args?.author ?? '').trim();
-      if (!msg) return { content: '要给语录正文才能投稿', isError: true };
-      if (!author) return { content: '要指明这句话是谁说的（author）', isError: true };
+      // 引用投稿：消息里带了引用块，且没显式给正文/作者时，用被引用的内容和人
+      const quoted = quotedOf(ctx);
+      const msgIn = String(args?.msg ?? '').trim();
+      const authorIn = String(args?.author ?? '').trim();
+      const msg = msgIn || quoted?.text || '';
+      const author = authorIn || quoted?.author || '';
+      if (!msg) {
+        return {
+          content: quoted === null
+            ? '要给语录正文才能投稿（或者在群里引用那句话再投稿，就不用打字）'
+            : '被引用的消息里没有正文，换成引用文字消息试试',
+          isError: true
+        };
+      }
+      if (!author) return { content: '要指明这句话是谁说的（author），或者引用他说的那条消息', isError: true };
       if (msg.length > 500) return { content: '语录太长了，500 字以内', isError: true };
 
       const c = cfg();
