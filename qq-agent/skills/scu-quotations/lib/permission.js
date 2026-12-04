@@ -8,6 +8,21 @@
 
 const ADMIN_ROLES = new Set(['owner', 'admin']);
 
+/**
+ * 场景判定：'group' 或 'private'。
+ *
+ * 文档说 ctx.kind 一定存在，但实测有宿主版本不给这个字段
+ * （chatKey/chatId 都正常，kind 是 undefined）。群聊里若照文档取
+ * ctx.kind !== 'group'，会把管理员误判成「私聊拿不到群身份」而拒绝。
+ * chatKey 形态稳定（orchestrator.js:568 就是 split(':') 取 kind），以它为准。
+ */
+export function chatKindOf(ctx) {
+  const fromKey = String(ctx?.chatKey ?? '').split(':')[0];
+  if (fromKey === 'group' || fromKey === 'private') return fromKey;
+  const fromCtx = String(ctx?.kind ?? '');
+  return fromCtx === 'group' || fromCtx === 'private' ? fromCtx : '';
+}
+
 export function parseWhitelist(value) {
   if (Array.isArray(value)) return value.map((x) => String(x).trim()).filter(Boolean);
   return String(value ?? '')
@@ -28,7 +43,7 @@ export async function checkPermission(ctx, { whitelist = [], qq: qqIn = '', requ
   // 白名单与身份无关，先判：这是唯一在私聊也能生效的授权
   if (qq && whitelist.includes(qq)) return { ok: true, via: 'whitelist' };
 
-  if (ctx.kind !== 'group') {
+  if (chatKindOf(ctx) !== 'group') {
     return {
       ok: false,
       via: 'none',

@@ -11,7 +11,7 @@ import path from 'node:path';
 import {
   Corpus, dataDir, readJson, writeJsonAtomic, rankAuthors, formatItem, RARITIES
 } from './lib/corpus.js';
-import { checkPermission, parseWhitelist } from './lib/permission.js';
+import { chatKindOf, checkPermission, parseWhitelist } from './lib/permission.js';
 
 let cfg = () => ({});
 let log = () => {};
@@ -105,9 +105,14 @@ function senderIdOf(ctx) {
     if (last?.senderId) return String(last.senderId);
   }
   // 私聊时 chatId 就是对方 QQ
-  if (ctx.kind === 'private') return String(ctx.chatId ?? '');
+  if (chatKindOf(ctx) === 'private') return String(ctx.chatId ?? '');
   return '';
 }
+
+/**
+ * 场景判定见 lib/permission.js 的 chatKindOf：以 chatKey 前缀为准，
+ * 因为实测有宿主版本的 ctx 不带 kind 字段。
+ */
 
 function ranks() {
   const c = cfg();
@@ -182,14 +187,8 @@ function makeDrawTool() {
     },
     async execute(ctx, args) {
       const c = cfg();
-      // 排障日志：私聊误判过一次，把现场的真实取值打出来，复现一次就能定位
-      log('draw: kind=%j chatKey=%j chatId=%j allowPrivate=%j',
-        ctx?.kind, ctx?.chatKey, ctx?.chatId, c.allowPrivate);
-      if (ctx.kind !== 'group' && c.allowPrivate === false) {
-        return {
-          content: `私聊不能抽卡，去群里抽吧（排障：kind=${JSON.stringify(ctx?.kind)} chatKey=${JSON.stringify(ctx?.chatKey)} allowPrivate=${JSON.stringify(c.allowPrivate)}）`,
-          isError: true
-        };
+      if (chatKindOf(ctx) === 'private' && c.allowPrivate === false) {
+        return { content: '私聊不能抽卡，去群里抽吧', isError: true };
       }
 
       const maxDraw = Math.min(50, Math.max(1, Number(c.maxDraw) || 50));

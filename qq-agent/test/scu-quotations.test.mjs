@@ -102,6 +102,29 @@ await checkAsync('单抽返回一条，带编号与作者', async () => {
   assert.ok(!r.isError, r.content);
   assert.match(r.content, /〔g\d+〕/);
 });
+// 回归：线上宿主版本的 ctx 没有 kind 字段，只有 chatKey。
+// 之前按文档直接读 ctx.kind 判断群聊/私聊，结果群聊抽卡被当成私聊拒掉。
+await checkAsync('宿主不给 ctx.kind 时，仍按 chatKey 认出这是群聊', async () => {
+  const noKind = ctx();
+  delete noKind.kind;
+  const r = await tools.get('draw').execute(noKind, {});
+  assert.ok(!r.isError, `不该被当成私聊拒绝：${r.content}`);
+  assert.match(r.content, /〔g\d+〕/);
+});
+await checkAsync('私聊 + allowPrivate=false 仍然拒绝', async () => {
+  settings.allowPrivate = false;
+  try {
+    const priv = ctx({ chatKey: 'private:9101', kind: 'private', chatId: '9101' });
+    const r = await tools.get('draw').execute(priv, {});
+    assert.ok(r.isError, '私聊该被拒');
+    assert.match(r.content, /私聊不能抽卡/);
+    // 同一个开关不能误伤群聊：群聊照抽
+    const g = await tools.get('draw').execute(ctx(), {});
+    assert.ok(!g.isError, `群聊不该被牵连：${g.content}`);
+  } finally {
+    settings.allowPrivate = true;
+  }
+});
 await checkAsync('count 超过上限被截断到 maxDraw', async () => {
   const r = await tools.get('draw').execute(ctx(), { count: 999 });
   assert.match(r.content, /共 50 抽/);

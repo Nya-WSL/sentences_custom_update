@@ -148,6 +148,11 @@ node test/scu-quotations.test.mjs
 
 ## 六、已知边界
 
+- **`ctx.kind` 可能不存在**。官方文档 `skill-reference.md` 写着它一定是
+  `'group'` 或 `'private'`，但实测有宿主版本只给 `chatKey`/`chatId`，`kind`
+  是 `undefined`。照文档直接读会把**群聊误判成私聊**（表现为群里抽卡报
+  「私聊不能抽卡」、群管投稿被拒）。本技能统一用 `chatKindOf()`
+  （`lib/permission.js`）从 `chatKey` 前缀判场景，`ctx.kind` 只作兜底。
 - **`role` 取值无据可查**。`owner`/`admin`/`member` 这个三元组在官方文档和源码
   里零证据（全仓 grep 无读取）。代码同时认 `owner` 和 `admin`；查不到身份时
   **拒绝并提示加白名单**，不放行。
