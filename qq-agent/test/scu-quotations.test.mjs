@@ -129,14 +129,26 @@ await checkAsync('count 超过上限被截断到 maxDraw', async () => {
   const r = await tools.get('draw').execute(ctx(), { count: 999 });
   assert.match(r.content, /共 50 抽/);
 });
-await checkAsync('指定作者只从该作者抽', async () => {
-  for (let i = 0; i < 20; i++) {   // UP 池有 35% 落空率，多跑几次必然命中
+await checkAsync('指定作者只从该作者抽（upPercent=100 必出）', async () => {
+  settings.upPercent = 100;
+  try {
     const r = await tools.get('draw').execute(ctx(), { author: '晨于曦Asahi' });
-    if (r.content.includes('UP 判定失败')) continue;
-    if (/路人/.test(r.content)) throw new Error(`抽到了别的作者：${r.content}`);
-    return;
+    assert.ok(!r.isError, r.content);
+    assert.doesNotMatch(r.content, /路人/, `抽到了别的作者：${r.content}`);
+    assert.match(r.content, /晨于曦Asahi/);
+  } finally {
+    settings.upPercent = 35;
   }
-  // 20 次全落空的概率 (0.65)^20 ≈ 0.0002，可接受
+});
+await checkAsync('upPercent=0 时必定走普通池，并给出提示', async () => {
+  settings.upPercent = 0;
+  try {
+    const r = await tools.get('draw').execute(ctx(), { author: '晨于曦Asahi' });
+    assert.ok(!r.isError, r.content);
+    assert.match(r.content, /走了普通池/);
+  } finally {
+    settings.upPercent = 35;
+  }
 });
 await checkAsync('作者不存在时报错并给建议', async () => {
   const r = await tools.get('draw').execute(ctx(), { author: '晨于曦' });

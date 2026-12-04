@@ -17,7 +17,8 @@
     "srPercent": 10,
     "rPercent": 25,
     "adminQq": [],
-    "allowPrivate": true
+    "allowPrivate": true,
+    "upPercent": 35
   },
   "configSchema": {
     "corpusFile": {
@@ -69,6 +70,13 @@
       "type": "boolean",
       "label": "允许私聊抽卡",
       "description": "关闭后只在群里响应"
+    },
+    "upPercent": {
+      "type": "number",
+      "label": "UP 池命中率（%）",
+      "description": "指定作者时命中该作者的概率，默认 35；填 100 就是必出",
+      "min": 0,
+      "max": 100
     }
   },
   "prompt": {

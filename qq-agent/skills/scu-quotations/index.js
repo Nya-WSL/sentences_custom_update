@@ -138,13 +138,17 @@ function makeHelpTool() {
       const cap = Math.min(50, Math.max(1, Number(c.maxDraw) || 50));
       const cd = Number(c.cooldownSec) || 0;
       const cdText = cd > 0 ? `（同一人 ${cd} 秒冷却）` : '';
+      const up = Math.min(100, Math.max(0, Number(c.upPercent ?? 35)));
+      const upText = up >= 100
+        ? '  抽 晨于曦Asahi 的 —— 只抽某个作者的（指定必出）'
+        : `  抽 晨于曦Asahi 的 —— 抽某个作者的（UP 池，${up}% 命中，没中就走普通池）`;
       return {
         content: `楠桐语录 · 用法
 
 【抽卡】${cdText}
   楠桐语录 / 抽卡 / 来一条语录 —— 抽一张，带稀有度
   十连 / 抽 10 条 —— 一次抽多张，上限 ${cap} 条
-  抽 晨于曦Asahi 的 —— 只抽某个作者的（UP 池）
+${upText}
 
 【查询】
   查语录 g12 / g12 是啥 —— 按编号精确查
@@ -219,8 +223,10 @@ function makeDrawTool() {
             : '';
           return { content: `没有作者叫「${pool}」的语录${hint}`, isError: true };
         }
-        // 原版 UP 池：35% 概率强制命中，其余落空就普通抽
-        if (Math.random() * 100 <= 35) {
+        // 原版 UP 池：默认 35% 概率强制命中，其余落空就普通抽。
+        // 命中率做成配置项 upPercent——原版写死 35，群友容易以为指定作者就该必出。
+        const upPercent = Math.min(100, Math.max(0, Number(c.upPercent ?? 35)));
+        if (Math.random() * 100 <= upPercent) {
           picked = Array.from({ length: count }, () => pickRandom(matched));
         } else {
           upMisses = 1;
@@ -246,7 +252,7 @@ function makeDrawTool() {
       });
 
       let text = lines.join('\n');
-      if (upMisses) text = `UP 判定失败，按普通池抽的：\n${text}`;
+      if (upMisses) text = `这次没抽到「${pool}」，走了普通池（再抽一次就好）：\n${text}`;
       if (count > 1) text += `\n—— 共 ${count} 抽`;
 
       log('抽卡 %d 条，用户 %s，UP=%s', count, qq || '?', pool || '无');
