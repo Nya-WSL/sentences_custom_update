@@ -1,0 +1,496 @@
+// 楠桐语录 · QQ Agent 技能入口
+//
+// 适配自 zhenxun_bot 的两个插件：
+//   gay_quotations（抽卡/查询/统计）  +  scu_bot（投稿/撤回/还原）
+// 原版的等概率抽卡、按作者占比分档、UP 池、冷却与上限语义都保留；
+// 发送方式、权限、持久化换成 QQ Agent 的写法。
+//
+// ⚠️ ctx 里没有 config/log，必须在 setup 里从 api 捕获。
+
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  Corpus, dataDir, readJson, writeJsonAtomic, rankAuthors, formatItem, RARITIES
+} from './lib/corpus.js';
+import { checkPermission, parseWhitelist } from './lib/permission.js';
+
+let cfg = () => ({});
+let log = () => {};
+let corpus = null;
+let stats = null;
+
+const STATS_FILE = () => path.join(dataDir(), 'stats.json');
+
+export function setup(api) {
+  cfg = api.config;
+  log = api.log;
+
+  api.registerTool(makeDrawTool());
+  api.registerTool(makeByIdTool());
+  api.registerTool(makeSearchTool());
+  api.registerTool(makeStatsTool());
+  api.registerTool(makeUploadTool());
+  api.registerTool(makeRevertTool());
+  api.registerTool(makeRestoreTool());
+
+  log('楠桐语录已加载，语料：%s', corpusFile());
+}
+
+// ── 基础设施 ───────────────────────────────────────────────────────────
+
+/** 语料路径：配置优先，其次 <数据目录>/scu-quotations/gay.json。 */
+function corpusFile() {
+  const c = cfg();
+  const configured = String(c.corpusFile ?? '').trim();
+  return configured || path.join(dataDir(), 'gay.json');
+}
+
+function store() {
+  const file = corpusFile();
+  if (!corpus || corpus.file !== file) corpus = new Corpus(file);
+  return corpus;
+}
+
+function loadStats() {
+  const file = STATS_FILE();
+  if (!stats || stats.__file !== file) {
+    const raw = readJson(file, null);
+    stats = {
+      __file: file,
+      total: { N: 0, R: 0, SR: 0, SSR: 0, all: 0 },
+      users: {},
+      ...(raw && typeof raw === 'object' ? raw : {})
+    };
+    stats.__file = file;
+    if (!stats.total || typeof stats.total !== 'object') stats.total = { N: 0, R: 0, SR: 0, SSR: 0, all: 0 };
+    if (!stats.users || typeof stats.users !== 'object') stats.users = {};
+  }
+  return stats;
+}
+
+function saveStats(s) {
+  const { __file, ...clean } = s;
+  writeJsonAtomic(STATS_FILE(), clean);
+}
+
+function bumpStat(qq, rank) {
+  const s = loadStats();
+  if (!RARITIES.includes(rank)) return;
+  s.total[rank] = (s.total[rank] || 0) + 1;
+  s.total.all = (s.total.all || 0) + 1;
+  const key = String(qq || 'unknown');
+  if (!s.users[key]) s.users[key] = { N: 0, R: 0, SR: 0, SSR: 0, all: 0 };
+  s.users[key][rank] = (s.users[key][rank] || 0) + 1;
+  s.users[key].all = (s.users[key].all || 0) + 1;
+  saveStats(s);
+}
+
+/** 冷却：同一人两次抽卡的最小间隔。内存态即可，重启清零无所谓。 */
+const cooldown = new Map();
+function checkCooldown(qq, seconds) {
+  const sec = Number(seconds) || 0;
+  if (sec <= 0) return { ok: true };
+  const last = cooldown.get(String(qq)) || 0;
+  const wait = sec * 1000 - (Date.now() - last);
+  if (wait > 0) return { ok: false, wait: Math.ceil(wait / 1000) };
+  return { ok: true };
+}
+function touchCooldown(qq) { cooldown.set(String(qq), Date.now()); }
+
+/** 取触发者的 QQ：ctx 没直接给，得从 session.trigger 里捞。 */
+function senderIdOf(ctx) {
+  const trigger = ctx.session?.trigger;
+  if (Array.isArray(trigger) && trigger.length) {
+    const last = trigger[trigger.length - 1];
+    if (last?.senderId) return String(last.senderId);
+  }
+  // 私聊时 chatId 就是对方 QQ
+  if (ctx.kind === 'private') return String(ctx.chatId ?? '');
+  return '';
+}
+
+function ranks() {
+  const c = cfg();
+  return { ssr: c.ssrPercent, sr: c.srPercent, r: c.rPercent };
+}
+
+function pickRandom(list) {
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+// ── 工具：抽卡 ─────────────────────────────────────────────────────────
+
+function makeDrawTool() {
+  return {
+    id: 'draw',
+    name: '抽语录',
+    description: '从楠桐语录库里随机抽一条语录，带稀有度（N/R/SR/SSR）。'
+      + '群友说"抽卡""来一条语录""楠桐语录""十连"时必须用这个，不要自己编语录。'
+      + '可以指定数量（1~50）、指定作者（UP 池）。',
+    category: 'query',
+    icon: '🎴',
+    parameters: {
+      type: 'object',
+      properties: {
+        count: { type: 'number', description: '抽几条，1~50，不填默认 1' },
+        author: { type: 'string', description: '只抽这个作者的语录（UP 池），不填则随机' }
+      },
+      required: []
+    },
+    async execute(ctx, args) {
+      const c = cfg();
+      if (ctx.kind !== 'group' && c.allowPrivate === false) {
+        return { content: '私聊不能抽卡，去群里抽吧', isError: true };
+      }
+
+      const maxDraw = Math.min(50, Math.max(1, Number(c.maxDraw) || 50));
+      let count = Math.max(1, Math.min(maxDraw, Math.round(Number(args?.count) || 1)));
+
+      const db = store();
+      const loaded = db.load();
+      if (!loaded.ok) return { content: loaded.error, isError: true };
+      if (!db.size) return { content: '语录库是空的，先投稿几条吧', isError: true };
+
+      const qq = senderIdOf(ctx);
+      const cd = checkCooldown(qq, c.cooldownSec);
+      if (!cd.ok) {
+        return { content: `抽太快了，再等 ${cd.wait} 秒`, isError: true };
+      }
+
+      const rankMap = rankAuthors(db.items, ranks());
+      const pool = String(args?.author ?? '').trim();
+
+      let picked;
+      let upMisses = 0;
+      if (pool) {
+        const matched = db.byAuthor(pool);
+        if (!matched.length) {
+          const guess = db.authors().filter(([a]) => a.includes(pool)).slice(0, 5);
+          const hint = guess.length
+            ? `，你是想找：${guess.map(([a]) => a).join('、')}？`
+            : '';
+          return { content: `没有作者叫「${pool}」的语录${hint}`, isError: true };
+        }
+        // 原版 UP 池：35% 概率强制命中，其余落空就普通抽
+        if (Math.random() * 100 <= 35) {
+          picked = Array.from({ length: count }, () => pickRandom(matched));
+        } else {
+          upMisses = 1;
+          picked = Array.from({ length: count }, () => pickRandom(db.items));
+        }
+      } else {
+        picked = Array.from({ length: count }, () => pickRandom(db.items));
+      }
+
+      if (!picked || !picked.length) {
+        return { content: '抽卡失败，请重试', isError: true };
+      }
+
+      touchCooldown(qq);
+      for (const item of picked) {
+        const info = rankMap.get(String(item.author));
+        bumpStat(qq, info?.rank ?? 'N');
+      }
+
+      const lines = picked.map((item) => {
+        const info = rankMap.get(String(item.author));
+        return formatItem(item, info ? `${info.rank}卡` : '');
+      });
+
+      let text = lines.join('\n');
+      if (upMisses) text = `UP 判定失败，按普通池抽的：\n${text}`;
+      if (count > 1) text += `\n—— 共 ${count} 抽`;
+
+      log('抽卡 %d 条，用户 %s，UP=%s', count, qq || '?', pool || '无');
+      // content 是给模型看的资料，实际发群由模型经 send_message 完成
+      return { content: text };
+    }
+  };
+}
+
+// ── 工具：按 id 查看 ───────────────────────────────────────────────────
+
+function makeByIdTool() {
+  return {
+    id: 'get-by-id',
+    name: '按编号查语录',
+    description: '按编号精确查一条语录，编号形如 g12 或 12。群友说"查语录 g12""g12 是啥"时用。',
+    category: 'query',
+    icon: '🔎',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '语录编号，可带 g 前缀，如 g12 或 12' }
+      },
+      required: ['id']
+    },
+    async execute(_ctx, args) {
+      const raw = String(args?.id ?? '').trim();
+      if (!/^g?\d+$/i.test(raw)) {
+        return { content: '编号格式不对，应该是 g12 或 12 这样的数字', isError: true };
+      }
+      const db = store();
+      const loaded = db.load();
+      if (!loaded.ok) return { content: loaded.error, isError: true };
+
+      const item = db.byId(raw);
+      if (!item) return { content: `没有编号 ${raw} 的语录（当前共 ${db.size} 条）`, isError: true };
+
+      const info = rankAuthors(db.items, ranks()).get(String(item.author));
+      return { content: formatItem(item, info ? `${info.rank}卡` : '') };
+    }
+  };
+}
+
+// ── 工具：关键词搜索 ───────────────────────────────────────────────────
+
+function makeSearchTool() {
+  return {
+    id: 'search',
+    name: '搜索语录',
+    description: '按关键词模糊搜索语录内容、作者或投稿人。群友说"有没有说 XX 的语录""找找 XX 的语录"时用。',
+    category: 'query',
+    icon: '🔍',
+    parameters: {
+      type: 'object',
+      properties: {
+        keyword: { type: 'string', description: '要搜的关键词' },
+        limit: { type: 'number', description: '最多返回几条，1~10，默认 5' }
+      },
+      required: ['keyword']
+    },
+    async execute(_ctx, args) {
+      const kw = String(args?.keyword ?? '').trim();
+      if (!kw) return { content: '要给个关键词才搜得到', isError: true };
+      const limit = Math.min(10, Math.max(1, Math.round(Number(args?.limit) || 5)));
+
+      const db = store();
+      const loaded = db.load();
+      if (!loaded.ok) return { content: loaded.error, isError: true };
+
+      const hits = db.search(kw, limit);
+      if (!hits.length) return { content: `没搜到含「${kw}」的语录（当前共 ${db.size} 条）` };
+
+      const rankMap = rankAuthors(db.items, ranks());
+      const lines = hits.map((item) => {
+        const info = rankMap.get(String(item.author));
+        return formatItem(item, info ? `${info.rank}卡` : '');
+      });
+      return { content: `含「${kw}」的语录：\n${lines.join('\n')}` };
+    }
+  };
+}
+
+// ── 工具：统计 ─────────────────────────────────────────────────────────
+
+function makeStatsTool() {
+  return {
+    id: 'stats',
+    name: '语录统计',
+    description: '看抽卡统计：库容量、作者分布、稀有度分布，或某个人抽到了多少张。'
+      + '群友说"语录统计""我抽了多少""谁最非"时用。',
+    category: 'query',
+    icon: '📊',
+    parameters: {
+      type: 'object',
+      properties: {
+        scope: {
+          type: 'string',
+          description: '统计范围：pool=语录库概况，me=我自己，all=全群累计',
+          enum: ['pool', 'me', 'all']
+        }
+      },
+      required: []
+    },
+    async execute(ctx, args) {
+      const scope = String(args?.scope ?? 'pool');
+      const db = store();
+
+      if (scope === 'pool') {
+        const loaded = db.load();
+        if (!loaded.ok) return { content: loaded.error, isError: true };
+        if (!db.size) return { content: '语录库是空的' };
+
+        const rankMap = rankAuthors(db.items, ranks());
+        const byRank = { N: 0, R: 0, SR: 0, SSR: 0 };
+        for (const [, info] of rankMap) byRank[info.rank] += info.count;
+
+        const top = db.authors().slice(0, 8)
+          .map(([a, n]) => `  ${a}：${n} 条（${rankMap.get(a)?.rank ?? 'N'}）`)
+          .join('\n');
+        return {
+          content: `语录库概况
+总条数：${db.size}
+作者数：${rankMap.size}
+稀有度分布：N ${byRank.N} / R ${byRank.R} / SR ${byRank.SR} / SSR ${byRank.SSR}
+条目最多的作者：
+${top}`
+        };
+      }
+
+      const s = loadStats();
+      if (scope === 'me') {
+        const qq = senderIdOf(ctx);
+        const u = s.users[qq];
+        if (!u) return { content: '你还没抽过语录' };
+        return {
+          content: `你一共抽了 ${u.all || 0} 次
+N ${u.N || 0} / R ${u.R || 0} / SR ${u.SR || 0} / SSR ${u.SSR || 0}`
+        };
+      }
+
+      const ranked = Object.entries(s.users)
+        .sort((a, b) => (b[1].all || 0) - (a[1].all || 0))
+        .slice(0, 8)
+        .map(([qq, u], i) => `  ${i + 1}. ${qq}：${u.all || 0} 次（SSR ${u.SSR || 0}）`)
+        .join('\n');
+      return {
+        content: `累计抽卡 ${s.total.all || 0} 次
+N ${s.total.N || 0} / R ${s.total.R || 0} / SR ${s.total.SR || 0} / SSR ${s.total.SSR || 0}
+抽得最多的：
+${ranked || '  还没有人抽过'}`
+      };
+    }
+  };
+}
+
+// ── 工具：投稿 ─────────────────────────────────────────────────────────
+
+function makeUploadTool() {
+  return {
+    id: 'upload',
+    name: '投稿语录',
+    description: '往语录库里新增一条。只有群主/管理员或白名单能用。'
+      + '群友说"投稿语录""收录这句"并给出内容和作者时用。',
+    category: 'media',
+    icon: '📥',
+    parameters: {
+      type: 'object',
+      properties: {
+        msg: { type: 'string', description: '语录正文' },
+        author: { type: 'string', description: '说话人（作者），必填' },
+        uploader: { type: 'string', description: '投稿来源/投稿人备注，可不填' }
+      },
+      required: ['msg', 'author']
+    },
+    async execute(ctx, args) {
+      const msg = String(args?.msg ?? '').trim();
+      const author = String(args?.author ?? '').trim();
+      if (!msg) return { content: '要给语录正文才能投稿', isError: true };
+      if (!author) return { content: '要指明这句话是谁说的（author）', isError: true };
+      if (msg.length > 500) return { content: '语录太长了，500 字以内', isError: true };
+
+      const c = cfg();
+      const perm = await checkPermission(ctx, { whitelist: parseWhitelist(c.adminQq), qq: senderIdOf(ctx) });
+      if (!perm.ok) return { content: perm.reason || '没有投稿权限', isError: true };
+
+      const db = store();
+      const loaded = db.load();
+      if (!loaded.ok && !/不存在/.test(loaded.error)) {
+        return { content: loaded.error, isError: true };
+      }
+
+      const dup = db.items.find((x) => x.msg === msg && String(x.author) === author);
+      if (dup) return { content: `这条已经收过了，编号 g${dup.id}` };
+
+      try {
+        const item = db.append({ msg, author, uploader: String(args?.uploader ?? '').trim() || null });
+        log('投稿成功 g%s，%s', item.id, author);
+        return { content: `已收录：〔g${item.id}〕 ${item.msg} | ${item.author}\n用「还原」可以撤销这次投稿` };
+      } catch (error) {
+        return { content: `写入失败：${error?.message ?? error}`, isError: true };
+      }
+    }
+  };
+}
+
+// ── 工具：撤回单条 ─────────────────────────────────────────────────────
+
+function makeRevertTool() {
+  return {
+    id: 'revert',
+    name: '撤回语录',
+    description: '按编号删掉一条语录。只有群主/管理员或白名单能用。不可撤销（可用"还原"恢复上一次写入前）。',
+    category: 'media',
+    icon: '🗑️',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '要删的语录编号，如 g12 或 12' }
+      },
+      required: ['id']
+    },
+    async execute(ctx, args) {
+      const raw = String(args?.id ?? '').trim();
+      if (!/^g?\d+$/i.test(raw)) {
+        return { content: '编号格式不对，应该是 g12 或 12 这样的数字', isError: true };
+      }
+
+      const c = cfg();
+      const perm = await checkPermission(ctx, { whitelist: parseWhitelist(c.adminQq), qq: senderIdOf(ctx) });
+      if (!perm.ok) return { content: perm.reason || '没有撤回权限', isError: true };
+
+      const db = store();
+      const loaded = db.load();
+      if (!loaded.ok) return { content: loaded.error, isError: true };
+
+      const removed = db.remove(raw);
+      if (!removed) return { content: `没有编号 ${raw} 的语录`, isError: true };
+      log('撤回 g%s（%s）', removed.id, removed.author);
+      return { content: `已撤回 〔g${removed.id}〕 ${removed.msg}\n要反悔的话，让管理员说「还原」` };
+    }
+  };
+}
+
+// ── 工具：还原 ─────────────────────────────────────────────────────────
+
+function makeRestoreTool() {
+  return {
+    id: 'restore',
+    name: '还原语录库',
+    description: '把语录库回滚到上一次写入（投稿或撤回）之前的状态。只有群主/管理员或白名单能用。'
+      + '群友说"还原语录""撤销上次操作"时用。',
+    category: 'media',
+    icon: '↩️',
+    parameters: { type: 'object', properties: {}, required: [] },
+    async execute(ctx) {
+      const c = cfg();
+      const perm = await checkPermission(ctx, { whitelist: parseWhitelist(c.adminQq), qq: senderIdOf(ctx) });
+      if (!perm.ok) return { content: perm.reason || '没有还原权限', isError: true };
+
+      const db = store();
+      const result = db.restore();
+      if (!result.ok) return { content: result.error, isError: true };
+      log('还原成功，现在 %d 条', result.count);
+      return { content: `已还原，语录库现在是 ${result.count} 条` };
+    }
+  };
+}
+
+// ── 能力（给别的技能用）────────────────────────────────────────────────
+
+export const providers = {
+  'quotations.random': ({ count = 1, author = '' } = {}) => {
+    const db = store();
+    const loaded = db.load();
+    if (!loaded.ok || !db.size) return [];
+    const n = Math.min(50, Math.max(1, Math.round(Number(count) || 1)));
+    const pool = author ? db.byAuthor(author) : db.items;
+    const src = pool.length ? pool : db.items;
+    const rankMap = rankAuthors(db.items, ranks());
+    return Array.from({ length: n }, () => {
+      const item = pickRandom(src);
+      const info = rankMap.get(String(item.author));
+      return { ...item, rank: info?.rank ?? 'N' };
+    });
+  }
+};
+
+/** 同步：只检查配置里的路径是否可读，不做 IO 探测。 */
+export function available() {
+  try {
+    return fs.existsSync(corpusFile());
+  } catch {
+    return false;
+  }
+}

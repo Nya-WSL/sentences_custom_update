@@ -1,0 +1,225 @@
+// 自检：不依赖 QQ Agent 运行时，用假的 api/ctx 直接跑核心逻辑。
+// 跑法：node test/scu-quotations.test.mjs
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+
+// 必须在 import 业务模块之前设，否则会落到真实 data/
+process.env.QQ_AGENT_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'scu-quotations-test-'));
+
+const { setup, providers } = await import('../skills/scu-quotations/index.js');
+const { rankAuthors, Corpus } = await import('../skills/scu-quotations/lib/corpus.js');
+
+// ── 造语料：3 个作者，数量刻意拉开以便验证稀有度 ──
+const dataDir = path.join(process.env.QQ_AGENT_DATA_DIR, 'scu-quotations');
+fs.mkdirSync(dataDir, { recursive: true });
+const corpusPath = path.join(dataDir, 'gay.json');
+const seed = [
+  { id: '1', msg: '楠桐系挨撅专业被撅一班', author: '晨于曦Asahi', uploader: null, time: '' },
+  { id: '2', msg: '救命我好想让晨宝打八小时三语联动轴啊', author: '晨于曦Asahi', uploader: null, time: '' },
+  { id: '3', msg: '测试语录三', author: '路人甲', uploader: null, time: '' },
+  { id: '4', msg: '测试语录四', author: '路人乙', uploader: 'b站某人', time: '' }
+];
+fs.writeFileSync(corpusPath, JSON.stringify(seed, null, 4), 'utf8');
+
+// ── 假 api：收集注册的工具 ──
+const tools = new Map();
+const settings = { corpusFile: corpusPath, maxDraw: 50, cooldownSec: 0, ssrPercent: 2, srPercent: 10, rPercent: 25, adminQq: '9101', allowPrivate: true };
+setup({
+  config: () => settings,
+  log: () => {},
+  registerTool: (def) => {
+    assert.ok(def?.id, '工具必须有 id');
+    assert.ok(def.name && def.description, `${def.id} 缺 name/description`);
+    assert.ok(def.parameters && def.execute, `${def.id} 缺 parameters/execute`);
+    tools.set(def.id, def);
+    return def.id;
+  }
+});
+
+// ── 假 ctx ──
+const sent = [];
+const ctx = (over = {}) => ({
+  chatKey: 'group:123456',
+  kind: 'group',
+  chatId: '123456',
+  selfId: '999',
+  session: { trigger: [{ senderId: '9101', senderName: '测试员' }] },
+  sender: {
+    sendTextBatch: async (_k, msgs) => { sent.push(msgs); return { sent: [], failed: [] }; }
+  },
+  onebot: {
+    // 刻意只认 owner/admin，验证 ADMIN_ROLES
+    call: async (action, params) => {
+      if (action !== 'get_group_member_info') throw new Error(`unexpected action ${action}`);
+      return params.user_id === 9101 ? { role: 'admin' } : { role: 'member' };
+    }
+  },
+  ...over
+});
+
+let pass = 0;
+const check = (name, fn) => {
+  try { fn(); pass += 1; console.log(`  ✓ ${name}`); }
+  catch (e) { console.error(`  ✗ ${name}\n    ${e.message}`); process.exitCode = 1; }
+};
+const checkAsync = async (name, fn) => {
+  try { await fn(); pass += 1; console.log(`  ✓ ${name}`); }
+  catch (e) { console.error(`  ✗ ${name}\n    ${e.message}`); process.exitCode = 1; }
+};
+
+console.log('\n[稀有度分档]');
+check('7 个工具全部注册', () => assert.equal(tools.size, 7));
+check('作者占比决定档位：占比高的是 N，占比低的是 SSR', () => {
+  const ranks = rankAuthors(seed, { ssr: 2, sr: 10, r: 25 });
+  // 晨于曦Asahi 2/4 = 50% > 25% → N；路人甲 1/4 = 25% <= 25% → R
+  assert.equal(ranks.get('晨于曦Asahi').rank, 'N');
+  assert.equal(ranks.get('路人甲').rank, 'R');
+});
+check('占比计算与原版一致（两位小数截断）', () => {
+  const ranks = rankAuthors(seed, {});
+  assert.equal(ranks.get('晨于曦Asahi').pct, 50);
+  assert.equal(ranks.get('路人甲').pct, 25);
+});
+
+console.log('\n[抽卡]');
+await checkAsync('单抽返回一条，带编号与作者', async () => {
+  const r = await tools.get('draw').execute(ctx(), {});
+  assert.ok(!r.isError, r.content);
+  assert.match(r.content, /〔g\d+〕/);
+});
+await checkAsync('count 超过上限被截断到 maxDraw', async () => {
+  const r = await tools.get('draw').execute(ctx(), { count: 999 });
+  assert.match(r.content, /共 50 抽/);
+});
+await checkAsync('指定作者只从该作者抽', async () => {
+  for (let i = 0; i < 20; i++) {   // UP 池有 35% 落空率，多跑几次必然命中
+    const r = await tools.get('draw').execute(ctx(), { author: '晨于曦Asahi' });
+    if (r.content.includes('UP 判定失败')) continue;
+    if (/路人/.test(r.content)) throw new Error(`抽到了别的作者：${r.content}`);
+    return;
+  }
+  // 20 次全落空的概率 (0.65)^20 ≈ 0.0002，可接受
+});
+await checkAsync('作者不存在时报错并给建议', async () => {
+  const r = await tools.get('draw').execute(ctx(), { author: '晨于曦' });
+  assert.ok(r.isError);
+  assert.match(r.content, /晨于曦Asahi/, '应给出相近作者名');
+});
+await checkAsync('冷却生效', async () => {
+  // 用一个没抽过的 QQ，避免受前面用例留下的冷却状态影响
+  const fresh = ctx({ session: { trigger: [{ senderId: '9301' }] } });
+  settings.cooldownSec = 999;
+  const first = await tools.get('draw').execute(fresh, {});
+  assert.ok(!first.isError, first.content);
+  const second = await tools.get('draw').execute(fresh, {});
+  assert.ok(second.isError, '第二次应被冷却挡住');
+  assert.match(second.content, /再等/);
+  settings.cooldownSec = 0;
+});
+
+console.log('\n[查询]');
+await checkAsync('按 id 查（带 g 前缀）', async () => {
+  const r = await tools.get('get-by-id').execute(ctx(), { id: 'g1' });
+  assert.match(r.content, /挨撅专业/);
+});
+await checkAsync('id 不存在返回错误', async () => {
+  const r = await tools.get('get-by-id').execute(ctx(), { id: 'g9999' });
+  assert.ok(r.isError);
+});
+await checkAsync('id 格式非法被拒', async () => {
+  const r = await tools.get('get-by-id').execute(ctx(), { id: 'abc' });
+  assert.ok(r.isError);
+});
+await checkAsync('关键词搜索命中', async () => {
+  const r = await tools.get('search').execute(ctx(), { keyword: '晨宝' });
+  assert.match(r.content, /三语联动轴/);
+});
+await checkAsync('搜索无结果不报错', async () => {
+  const r = await tools.get('search').execute(ctx(), { keyword: '不存在的关键词xyz' });
+  assert.ok(!r.isError);
+  assert.match(r.content, /没搜到/);
+});
+
+console.log('\n[统计]');
+await checkAsync('pool 概况给出总条数与作者数', async () => {
+  const r = await tools.get('stats').execute(ctx(), { scope: 'pool' });
+  assert.match(r.content, /总条数：4/);
+  assert.match(r.content, /作者数：3/);
+});
+await checkAsync('me 统计在抽过之后有数字', async () => {
+  const r = await tools.get('stats').execute(ctx(), { scope: 'me' });
+  assert.match(r.content, /一共抽了/);
+});
+
+console.log('\n[投稿与权限]');
+await checkAsync('管理员可以投稿，id 自增', async () => {
+  const r = await tools.get('upload').execute(ctx(), { msg: '新语录', author: '新人' });
+  assert.ok(!r.isError, r.content);
+  assert.match(r.content, /g5/);
+});
+await checkAsync('非管理员被拒', async () => {
+  const r = await tools.get('upload').execute(
+    ctx({ session: { trigger: [{ senderId: '8008' }] } }),
+    { msg: '偷投', author: '坏人' }
+  );
+  assert.ok(r.isError);
+  assert.match(r.content, /群主或管理员|白名单/);
+});
+await checkAsync('重复投稿不重复写入', async () => {
+  const r = await tools.get('upload').execute(ctx(), { msg: '新语录', author: '新人' });
+  assert.ok(!r.isError);
+  assert.match(r.content, /已经收过/);
+});
+await checkAsync('缺 author 被拒', async () => {
+  const r = await tools.get('upload').execute(ctx(), { msg: '只有内容' });
+  assert.ok(r.isError);
+});
+
+console.log('\n[撤回与还原]');
+await checkAsync('撤回按 id 删除', async () => {
+  const r = await tools.get('revert').execute(ctx(), { id: 'g3' });
+  assert.ok(!r.isError, r.content);
+  const after = await tools.get('get-by-id').execute(ctx(), { id: 'g3' });
+  assert.ok(after.isError, 'g3 应该已被删除');
+});
+await checkAsync('还原把删掉的恢复回来', async () => {
+  const r = await tools.get('restore').execute(ctx());
+  assert.ok(!r.isError, r.content);
+  const after = await tools.get('get-by-id').execute(ctx(), { id: 'g3' });
+  assert.ok(!after.isError, 'g3 应该已恢复');
+});
+await checkAsync('没有备份时还原给出明确错误', async () => {
+  fs.rmSync(`${corpusPath}.bak`, { force: true });
+  const r = await tools.get('restore').execute(ctx());
+  assert.ok(r.isError);
+  assert.match(r.content, /没有可还原的备份/);
+});
+
+console.log('\n[持久化]');
+check('投稿后语料文件是合法 JSON', () => {
+  const raw = JSON.parse(fs.readFileSync(corpusPath, 'utf8'));
+  assert.ok(Array.isArray(raw));
+  assert.ok(raw.length >= 4);
+});
+check('统计文件写在数据目录，不在技能目录', () => {
+  const statsPath = path.join(dataDir, 'stats.json');
+  assert.ok(fs.existsSync(statsPath), 'stats.json 应该存在');
+  assert.ok(!fs.existsSync(path.join(import.meta.dirname, '..', 'skills', 'scu-quotations', 'stats.json')));
+});
+
+console.log('\n[能力]');
+check('quotations.random 返回指定条数', () => {
+  const list = providers['quotations.random']({ count: 3 });
+  assert.equal(list.length, 3);
+  assert.ok(list.every((x) => x.msg && x.rank));
+});
+check('quotations.random 指定作者时只返回该作者', () => {
+  const list = providers['quotations.random']({ count: 5, author: '路人乙' });
+  assert.ok(list.length > 0);
+  assert.ok(list.every((x) => x.author === '路人乙'));
+});
+
+console.log(`\n通过 ${pass} 项`);

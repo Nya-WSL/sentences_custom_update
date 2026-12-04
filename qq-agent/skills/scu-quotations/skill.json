@@ -1,0 +1,84 @@
+{
+  "id": "scu-quotations",
+  "name": "楠桐语录",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "category": "media",
+  "description": "楠桐语录抽卡、按 id/关键词查询、统计与投稿。群里有人要语录、抽卡、查语录、看谁抽到最多时使用。",
+  "author": "Nya-WSL",
+  "enabledByDefault": true,
+  "capabilities": ["quotations.random"],
+  "requires": [],
+  "settings": {
+    "corpusFile": "",
+    "maxDraw": 50,
+    "cooldownSec": 10,
+    "ssrPercent": 2,
+    "srPercent": 10,
+    "rPercent": 25,
+    "adminQq": [],
+    "allowPrivate": true
+  },
+  "configSchema": {
+    "corpusFile": {
+      "type": "string",
+      "label": "语录库 JSON 路径",
+      "description": "绝对路径，指向 gay.json。留空则用 <数据目录>/scu-quotations/gay.json"
+    },
+    "maxDraw": {
+      "type": "number",
+      "label": "单次最多抽多少条",
+      "description": "1~50，超出会被截断",
+      "min": 1,
+      "max": 50
+    },
+    "cooldownSec": {
+      "type": "number",
+      "label": "抽卡冷却（秒）",
+      "description": "同一人两次抽卡的最小间隔，0 为不限制",
+      "min": 0,
+      "max": 3600
+    },
+    "ssrPercent": {
+      "type": "number",
+      "label": "SSR 概率（%）",
+      "description": "默认 2",
+      "min": 0,
+      "max": 100
+    },
+    "srPercent": {
+      "type": "number",
+      "label": "SR 概率（%）",
+      "description": "默认 10",
+      "min": 0,
+      "max": 100
+    },
+    "rPercent": {
+      "type": "number",
+      "label": "R 概率（%）",
+      "description": "默认 25，剩下的全部是 N",
+      "min": 0,
+      "max": 100
+    },
+    "adminQq": {
+      "type": "string",
+      "label": "额外授权 QQ",
+      "description": "除群主/管理员外，允许投稿与撤回的 QQ 号，逗号分隔"
+    },
+    "allowPrivate": {
+      "type": "boolean",
+      "label": "允许私聊抽卡",
+      "description": "关闭后只在群里响应"
+    }
+  },
+  "prompt": {
+    "sections": [
+      {
+        "id": "scu-quotations-note",
+        "title": "楠桐语录",
+        "priority": 45,
+        "content": "群友说「楠桐语录」「抽卡」「来一条语录」「查语录 g12」「语录统计」「投稿语录」时，调用 scu-quotations 的工具，不要把语录内容自己编。抽卡结果原样转述，不要改写括号编号和作者。"
+      }
+    ]
+  }
+}
