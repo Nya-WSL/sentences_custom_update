@@ -11,6 +11,7 @@ data/
 *.bak
 *.log
 **/*.log
+*.zip
 .DS_Store
 .idea/
 .vscode/

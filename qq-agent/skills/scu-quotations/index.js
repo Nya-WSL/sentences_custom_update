@@ -182,8 +182,14 @@ function makeDrawTool() {
     },
     async execute(ctx, args) {
       const c = cfg();
+      // 排障日志：私聊误判过一次，把现场的真实取值打出来，复现一次就能定位
+      log('draw: kind=%j chatKey=%j chatId=%j allowPrivate=%j',
+        ctx?.kind, ctx?.chatKey, ctx?.chatId, c.allowPrivate);
       if (ctx.kind !== 'group' && c.allowPrivate === false) {
-        return { content: '私聊不能抽卡，去群里抽吧', isError: true };
+        return {
+          content: `私聊不能抽卡，去群里抽吧（排障：kind=${JSON.stringify(ctx?.kind)} chatKey=${JSON.stringify(ctx?.chatKey)} allowPrivate=${JSON.stringify(c.allowPrivate)}）`,
+          isError: true
+        };
       }
 
       const maxDraw = Math.min(50, Math.max(1, Number(c.maxDraw) || 50));
