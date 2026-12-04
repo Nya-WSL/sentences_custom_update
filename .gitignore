@@ -7,6 +7,9 @@ build/
 data/
 *.tmp
 
+# 数据源：本机自己放，不进版本库
+gay.json
+
 # 备份与本地文件
 *.bak
 *.log
