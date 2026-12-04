@@ -198,6 +198,22 @@ await checkAsync('没有备份时还原给出明确错误', async () => {
   assert.match(r.content, /没有可还原的备份/);
 });
 
+console.log('\n[配置错误]');
+await checkAsync('语料路径填错时报错里带绝对路径，而不是静默失效', async () => {
+  settings.corpusFile = path.join(process.env.QQ_AGENT_DATA_DIR, 'nope', 'missing.json');
+  const r = await tools.get('draw').execute(ctx(), {});
+  assert.ok(r.isError);
+  assert.match(r.content, /语录库不存在/);
+  assert.ok(r.content.includes('missing.json'), '错误信息要带具体路径，否则用户不知道去哪改');
+  settings.corpusFile = corpusPath;
+});
+await checkAsync('available() 恒为真，语料缺失也不该让技能整体掉线', async () => {
+  settings.corpusFile = '';
+  const m = await import('../skills/scu-quotations/index.js');
+  assert.equal(m.available(), true, '返回 false 会让工具整体不注册，用户连报错都看不到');
+  settings.corpusFile = corpusPath;
+});
+
 console.log('\n[持久化]');
 check('投稿后语料文件是合法 JSON', () => {
   const raw = JSON.parse(fs.readFileSync(corpusPath, 'utf8'));

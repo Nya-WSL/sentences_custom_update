@@ -7,7 +7,6 @@
 //
 // ⚠️ ctx 里没有 config/log，必须在 setup 里从 api 捕获。
 
-import fs from 'node:fs';
 import path from 'node:path';
 import {
   Corpus, dataDir, readJson, writeJsonAtomic, rankAuthors, formatItem, RARITIES
@@ -486,11 +485,14 @@ export const providers = {
   }
 };
 
-/** 同步：只检查配置里的路径是否可读，不做 IO 探测。 */
+/**
+ * 恒为 true，刻意不在这里检查语料是否存在。
+ *
+ * manager.js:187-199 里 available() 返回 false 会导致整个技能 UNAVAILABLE、
+ * 工具**整体不注册**，而 availableReason 一直是空串（plugin-loader.js:432），
+ * 界面只会显示"依赖不满足"——用户既看不到具体原因，也拿不到任何工具去问。
+ * 语料路径填错属于配置问题，工具执行时报"语录库不存在：<绝对路径>"才可操作。
+ */
 export function available() {
-  try {
-    return fs.existsSync(corpusFile());
-  } catch {
-    return false;
-  }
+  return true;
 }
